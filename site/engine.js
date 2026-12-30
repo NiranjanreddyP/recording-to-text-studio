@@ -1,0 +1,53 @@
+import { FFmpeg } from './ffmpeg/index.js';
+import './asr/vosk.js';
+const url = path => new URL(path, import.meta.url).href;
+const rate = 16000;
+// Wait for Kaldi before decoding more audio. A slow machine cannot accumulate hours of PCM.
+function accept(rec, submit) {
+  return new Promise((resolve, reject) => {
+    const names = ['result', 'partialresult', 'error'];
+    const cleanup = () => { clearTimeout(timer); for (const name of names) rec.removeEventListener(name, reply); };
+    const reply = event => { cleanup(); if (event.type === 'error') reject(Error(event.detail.error)); else resolve(event.detail.result); };
+    const timer = setTimeout(() => { cleanup(); reject(Error('Speech engine stopped responding.')); }, 120000);
+    for (const name of names) rec.addEventListener(name, reply);
+    try { submit(); } catch (error) { cleanup(); reject(error); }
+  });
+}
+self.onmessage = async ({data:{file,clean}}) => {
+  const ff = new FFmpeg(); let model, rec;
+  try {
+    await ff.load({coreURL:url('./core/ffmpeg-core.js'), wasmURL:url('./core/ffmpeg-core.wasm')});
+    await ff.createDir('/input');
+    if (!await ff.mount('WORKERFS',{blobs:[{name:'recording',data:file}]},'/input')) throw Error('Cannot mount recording.');
+    const input='/input/recording'; let duration=0, audio=false;
+    const inspect=({message})=>{const m=/Duration:\s*(\d+):(\d+):([\d.]+)/.exec(message);if(m)duration=3600*Number(m[1])+60*Number(m[2])+Number(m[3]);if(/Stream #.*Audio:/.test(message))audio=true;};
+    ff.on('log',inspect); await ff.exec(['-hide_banner','-i',input]); ff.off('log',inspect);
+    if(!audio) throw Error('No readable audio track.');
+    if(!duration) throw Error('Unknown duration. Export the recording as MP4 or WAV.');
+    if(duration<120||duration>7200.05) throw Error('Choose a recording between 2 minutes and 2 hours.');
+    postMessage({status:'Loading English speech model from this site…'});
+    model = await Vosk.createModel(url('./models/english-0.15.tar.gz'),-1);
+    rec = new model.KaldiRecognizer(rate);
+    let speech=false;
+    for(let start=0; start<duration-0.005; start+=30){
+      const length=Math.min(30,duration-start);
+      postMessage({status:`Transcribing minute ${Math.floor(start/60)+1} of ${Math.ceil(duration/60)}…`,pct:100*start/duration});
+      const code=await ff.exec(['-ss',String(start),'-i',input,'-t',String(length),'-map','0:a:0','-vn','-ac','1','-ar','16000',...(clean?['-af','highpass=f=70,afftdn=nf=-25']:[]),'-f','f32le','chunk.pcm']);
+      if(code) throw Error(`Audio decode failed at ${start} seconds.`);
+      const bytes=await ff.readFile('chunk.pcm'); await ff.deleteFile('chunk.pcm');
+      const samples=new Float32Array(bytes.buffer,bytes.byteOffset,Math.floor(bytes.byteLength/4));
+      if(!samples.length && length>0.05) throw Error(`Audio ended before the video at ${start} seconds.`);
+      for(let offset=0;offset<samples.length;offset+=rate*2){
+        const block=samples.subarray(offset,offset+rate*2);
+        const audible=block.some(x=>Math.abs(x)>0.0001);
+        if(!audible&&!speech) continue;
+        const result=await accept(rec,()=>rec.acceptWaveformFloat(block,rate));
+        speech=audible || !!result?.partial;
+        if(result?.text) postMessage({line:result.text});
+      }
+    }
+    const final=await accept(rec,()=>rec.retrieveFinalResult()); if(final?.text) postMessage({line:final.text});
+    postMessage({done:true,pct:100});
+  }catch(e){postMessage({error:e?.message||'Could not load the speech model or decode audio.'});}
+  finally{rec?.remove();model?.terminate();ff.terminate();}
+};

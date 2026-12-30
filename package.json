@@ -1,0 +1,1 @@
+{"name":"media-transcriber","version":"1.0.0","private":true,"scripts":{"build":"node build.mjs"},"dependencies":{"@ffmpeg/core":"0.12.10","@ffmpeg/ffmpeg":"0.12.15","vosk-browser":"0.0.8"}}

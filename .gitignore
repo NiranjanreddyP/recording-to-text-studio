@@ -1,0 +1,7 @@
+node_modules/
+.npm-cache/
+dist/
+.verify/
+recordings/
+transcripts/
+.DS_Store
