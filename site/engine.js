@@ -14,11 +14,15 @@ function accept(rec, submit) {
   });
 }
 self.onmessage = async ({data:{file,clean}}) => {
-  const ff = new FFmpeg(); let model, rec;
-  try {
+  let ff, model, rec, position=0;
+  const openDecoder=async()=>{
+    ff?.terminate(); ff=new FFmpeg();
     await ff.load({coreURL:url('./core/ffmpeg-core.js'), wasmURL:url('./core/ffmpeg-core.wasm')});
     await ff.createDir('/input');
     if (!await ff.mount('WORKERFS',{blobs:[{name:'recording',data:file}]},'/input')) throw Error('Cannot mount recording.');
+  };
+  try {
+    await openDecoder();
     const input='/input/recording'; let duration=0, audio=false;
     const inspect=({message})=>{const m=/Duration:\s*(\d+):(\d+):([\d.]+)/.exec(message);if(m)duration=3600*Number(m[1])+60*Number(m[2])+Number(m[3]);if(/Stream #.*Audio:/.test(message))audio=true;};
     ff.on('log',inspect); await ff.exec(['-hide_banner','-i',input]); ff.off('log',inspect);
@@ -30,6 +34,9 @@ self.onmessage = async ({data:{file,clean}}) => {
     rec = new model.KaldiRecognizer(rate);
     let speech=false;
     for(let start=0; start<duration-0.005; start+=30){
+      position=start;
+      // Release WASM decoder allocations periodically without losing recognizer state.
+      if(start && start%600===0) await openDecoder();
       const length=Math.min(30,duration-start);
       postMessage({status:`Transcribing minute ${Math.floor(start/60)+1} of ${Math.ceil(duration/60)}…`,pct:100*start/duration});
       const code=await ff.exec(['-ss',String(start),'-i',input,'-t',String(length),'-map','0:a:0','-vn','-ac','1','-ar','16000',...(clean?['-af','highpass=f=70,afftdn=nf=-25']:[]),'-f','f32le','chunk.pcm']);
@@ -48,6 +55,6 @@ self.onmessage = async ({data:{file,clean}}) => {
     }
     const final=await accept(rec,()=>rec.retrieveFinalResult()); if(final?.text) postMessage({line:final.text});
     postMessage({done:true,pct:100});
-  }catch(e){postMessage({error:e?.message||'Could not load the speech model or decode audio.'});}
+  }catch(e){postMessage({error:`At ${position}s: ${e?.message || String(e || 'Speech model or audio decoder unavailable.')}`});}
   finally{rec?.remove();model?.terminate();ff.terminate();}
 };
